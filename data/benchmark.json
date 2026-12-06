@@ -1,0 +1,28 @@
+{
+  "edition": "forum100_all_scored_20261129",
+  "users": 100,
+  "questions": 896,
+  "splits": {
+    "recall": {
+      "questions": 647,
+      "users": 100,
+      "snapshots": 100,
+      "task_counts": {
+        "recall": 647
+      },
+      "source_dataset_manifest_sha256": "5b081b2a8940c7cc5e2c12a3475f2886203ecd4a03384ea61467071d4f3b7204",
+      "index": "recall_index.jsonl"
+    },
+    "prediction": {
+      "questions": 249,
+      "users": 100,
+      "snapshots": 249,
+      "task_counts": {
+        "binary_preference": 218,
+        "four_image": 31
+      },
+      "source_dataset_manifest_sha256": "443e09955efb476f8b3d9062398210d8c917002ce3b5656731d0daa9e44487c2",
+      "index": "prediction_index.jsonl"
+    }
+  }
+}

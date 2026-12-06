@@ -1,0 +1,3 @@
+{"question_id": "demo-recall", "user_id": "DEMO", "correct_option": "A", "task_type": "recall", "approved": true}
+{"question_id": "demo-binary", "user_id": "DEMO", "correct_option": "B", "task_type": "binary_preference", "approved": true, "category": "negative"}
+{"question_id": "demo-four", "user_id": "DEMO", "correct_option": "C", "task_type": "four_image", "approved": true}

@@ -1,0 +1,126 @@
+{
+  "user_id": "DEMO",
+  "target_name": "Avery",
+  "histories": [
+    {
+      "id": "H001",
+      "posts": [
+        {
+          "id": "P001",
+          "date": "2025-01-01T12:00:00+00:00",
+          "author": "Avery",
+          "content": [
+            {
+              "type": "image",
+              "path": "../media/quiet.png"
+            },
+            {
+              "type": "text",
+              "text": "The muted teal and large blank margins make this print easy to live with. I would put it above my desk."
+            }
+          ]
+        },
+        {
+          "id": "P002",
+          "date": "2025-01-02T12:00:00+00:00",
+          "author": "Avery",
+          "content": [
+            {
+              "type": "image",
+              "path": "../media/noisy.png"
+            },
+            {
+              "type": "text",
+              "text": "I dislike saturated colours when repeated shapes make the print feel crowded."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "demo-recall",
+      "history_id": "H001",
+      "answer_format": "four_option",
+      "prompt": "Where did Avery want to display the print with wide margins?",
+      "images": [
+        {
+          "path": "../media/quiet.png"
+        }
+      ],
+      "options": [
+        {
+          "label": "A",
+          "text": "Above the desk"
+        },
+        {
+          "label": "B",
+          "text": "On the staircase"
+        },
+        {
+          "label": "C",
+          "text": "By the front door"
+        },
+        {
+          "label": "D",
+          "text": "In the kitchen"
+        }
+      ]
+    },
+    {
+      "id": "demo-binary",
+      "history_id": "H001",
+      "answer_format": "two_option",
+      "prompt": "How would Avery likely feel about the palette in this print?",
+      "images": [
+        {
+          "path": "../media/bright.png"
+        }
+      ],
+      "options": [
+        {
+          "label": "A",
+          "text": "Positive"
+        },
+        {
+          "label": "B",
+          "text": "Negative"
+        }
+      ]
+    },
+    {
+      "id": "demo-four",
+      "history_id": "H001",
+      "answer_format": "four_option",
+      "prompt": "Which print uses a palette closest to Avery's stated preference for muted teal?",
+      "images": [],
+      "options": [
+        {
+          "label": "A",
+          "image": {
+            "path": "../media/warm.png"
+          }
+        },
+        {
+          "label": "B",
+          "image": {
+            "path": "../media/bright.png"
+          }
+        },
+        {
+          "label": "C",
+          "image": {
+            "path": "../media/mint.png"
+          }
+        },
+        {
+          "label": "D",
+          "image": {
+            "path": "../media/cold.png"
+          }
+        }
+      ]
+    }
+  ]
+}

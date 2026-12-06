@@ -1,0 +1,6 @@
+# Adapter environment only. Latest public Memoryos core remains unmodified.
+# FAISS runs on CPU, and the original MiniLM checkpoint is retained.
+numpy>=1.24,<3
+faiss-cpu>=1.7.4,<2
+sentence-transformers==5.0.0
+openai>=1.90.0,<3

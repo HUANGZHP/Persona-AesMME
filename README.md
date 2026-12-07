@@ -2,6 +2,15 @@
 
 Persona-AesMME evaluates whether a multimodal agent can remember a person's aesthetic judgments and use earlier feedback to predict that person's response to unseen art and photography. The benchmark uses chronologically ordered forum histories for 100 users, represented by aliases.
 
+## Code
+
+| Component | Source |
+| --- | --- |
+| Native memory baselines and model-only runner | [experiments/forum_baselines/run.py](experiments/forum_baselines/run.py) |
+| MAM v0.10 preference extraction and matching | [experiments/aesmme_aesthetic_memory/grounded_tool.py](experiments/aesmme_aesthetic_memory/grounded_tool.py) |
+| MAM state and scoring | [mam.py](experiments/aesmme_aesthetic_memory/mam.py) · [score.py](experiments/aesmme_aesthetic_memory/score.py) |
+| Classical computer vision baseline | [experiments/forum_baselines/classic_cv.py](experiments/forum_baselines/classic_cv.py) |
+
 ## Benchmark
 
 | Task | Questions | Input and objective | Metrics |
@@ -14,6 +23,8 @@ Persona-AesMME evaluates whether a multimodal agent can remember a person's aest
 All questions are test items. Each prediction is linked to an earlier history snapshot, and later target opinions supply the candidate answer key. A subset of prediction histories includes documented editorial additions. Use the audit metadata to distinguish the edited inputs from the source material. The answer key represents the scored edition's candidate labels, some of which retain uncertainty about how well the earlier history supports a prediction.
 
 The public repository contains the [benchmark metadata](data/benchmark.json), [recall index](data/recall_index.jsonl), [prediction index](data/prediction_index.jsonl), and a [three-question synthetic example](data/demo/) with generated images. The full forum text and media require redistribution review. The synthetic example supports pipeline checks and is excluded from benchmark scores.
+
+The metadata and indexes describe the **2026-12-07** post-review edition. This edition updates prediction history evidence and keeps the 896 question IDs and candidate answers used by the previous scored edition. Use the dataset manifest checksums in `data/benchmark.json` to identify the matching package.
 
 ## Quick start
 

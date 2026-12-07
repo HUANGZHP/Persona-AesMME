@@ -1,5 +1,5 @@
 {
-  "edition": "forum100_all_scored_20261129",
+  "edition": "forum100_four_review_history_repaired_20261207",
   "users": 100,
   "questions": 896,
   "splits": {
@@ -10,7 +10,7 @@
       "task_counts": {
         "recall": 647
       },
-      "source_dataset_manifest_sha256": "5b081b2a8940c7cc5e2c12a3475f2886203ecd4a03384ea61467071d4f3b7204",
+      "source_dataset_manifest_sha256": "cbe1387ee3a14372668359c8952189a89034674416f9b73b529383f4b59478bf",
       "index": "recall_index.jsonl"
     },
     "prediction": {
@@ -21,7 +21,7 @@
         "binary_preference": 218,
         "four_image": 31
       },
-      "source_dataset_manifest_sha256": "443e09955efb476f8b3d9062398210d8c917002ce3b5656731d0daa9e44487c2",
+      "source_dataset_manifest_sha256": "e332aea06445456d36c204e9b00dc8ada8982d583db542f696254b0da048e1d3",
       "index": "prediction_index.jsonl"
     }
   }

@@ -851,6 +851,446 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid checkpoint"):
             run_backend(rows, native, api, Mock(), out, self.root, mam_backend=addon, use_mam_tool=True)
 
+    def test_source_ranking_can_recover_an_old_opinion_and_excludes_quotes(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        own = "I prefer a quiet background behind birds, unless the surroundings add to the story."
+        other = "I love a distracting background full of bright branches."
+        history = {
+            "id": "H1",
+            "posts": [
+                {**self.post, "content": [
+                    {"type": "quote", "content": [{"type": "text", "text": other}]},
+                    {"type": "format", "content": [{"type": "text", "text": own}]},
+                ]},
+                {**self.post, "id": "other-speaker", "author": "Another member",
+                 "content": [{"type": "text", "text": other}]},
+                *[{**self.post, "id": f"recent-{i}",
+                   "content": [{"type": "text", "text": f"I liked that lens on a walk at dawn {i}."}]}
+                  for i in range(35)],
+            ],
+        }
+        candidates = grounded_tool.rank_source_passages(history, self.target, ["background", "bird"], limit=3)
+        self.assertLessEqual(len(candidates), 3)
+        self.assertIn((self.post["id"], own), {(p["post_id"], p["quote"]) for p in candidates.values()})
+        self.assertNotIn(other, json.dumps(candidates))
+
+    def test_source_tool_compares_four_separate_observations_and_checks_evidence_ids(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        q = {"prompt": "Which work would the user like?", "images": [],
+             "options": [{"label": label, "image": {"path": label}} for label in "ABCD"]}
+        notes = {label: {"palette": f"private-observation-{label}"} for label in "ABCD"}
+        api, encode = Mock(), Mock()
+        seen = []
+
+        def respond(messages, **settings):
+            schema = settings["response_format"]["json_schema"]["name"]
+            request = json.loads(messages[-1]["content"][0]["text"])
+            label = request["current_work"]["palette"][-1]
+            self.assertEqual(sum(note["palette"] in json.dumps(request) for note in notes.values()), 1)
+            seen.append((schema, label))
+            if schema == "mam_source_query":
+                return json.dumps({"focus": "colour saturation", "terms": ["muted colours"]})
+            self.assertEqual(schema, "mam_source_select")
+            if label != "C":
+                return '{"matches":[]}'
+            source = "absent-in-this-snapshot" if forge_id else next(iter(request["passages"]))
+            return json.dumps({"matches": [{
+                "id": source, "aspect": "palette", "polarity": "positive", "scope": "muted colours",
+                "condition": "provided the subject remains clear", "match": "comparable",
+                "basis": "stated_preference",
+            }]})
+
+        api.complete.side_effect = respond
+        forge_id = False
+        result = grounded_tool.source_preferences(api, self.history, self.target, q, notes, encode)
+        expected = [(stage, label) for label in "ABCD" for stage in ("mam_source_query", "mam_source_select")]
+        self.assertEqual(seen, expected)
+        self.assertEqual({target for target, matches in result["targets"].items() if matches}, {"C"})
+        self.assertEqual(result["targets"]["C"][0]["quote"], self.quote)
+        encode.assert_not_called()
+        forge_id = True
+        with self.assertRaisesRegex(ValueError, "Invalid source evidence match"):
+            grounded_tool.source_preferences(api, self.history, self.target, q, notes, encode)
+
+    def test_v012_checks_own_words_before_comparing_each_actual_option(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        q = {"prompt": "Which work would the user like?", "images": [],
+             "options": [{"label": label, "image": {"path": label}} for label in "ABCD"]}
+        broken_claim = {"quote": self.quote, "feature": "harsh saturation", "polarity": "negative",
+                        "scope": "general", "condition": "provided the subject remains clear"}
+        api = Mock()
+        pictures = []
+        current_image = None
+
+        def respond(messages, **settings):
+            nonlocal current_image
+            schema = settings["response_format"]["json_schema"]["name"]
+            blocks = messages[-1]["content"]
+            request = json.loads(blocks[0]["text"])
+            if schema == "mam_prediction_query":
+                self.assertEqual(len(blocks), 2)
+                current_image = blocks[1]["image_url"]["url"]
+                pictures.append(current_image)
+                return json.dumps({"focus": "saturation", "terms": ["muted colours"],
+                                   "cues": [f"Observed treatment in {current_image}"]})
+            if schema == "mam_prediction_source":
+                self.assertEqual(len(blocks), 1)
+                self.assertNotIn("options", request)
+                self.assertNotIn("I hate these colours.", json.dumps(request))
+                source = next(iter(request["passages"]))
+                return json.dumps({"claims": [
+                    {"id": source, **broken_claim},
+                    {"id": source, **broken_claim, "feature": "muted colours", "quote": "An invented quote."},
+                    {"id": source, **broken_claim, "feature": "muted colours"},
+                ]})
+            if schema == "mam_prediction_verify":
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(list(request), ["1"])
+                self.assertNotIn("polarity", request["1"])
+                return '{"decisions":[{"id":"1","polarity":"negative"}]}'
+            self.assertEqual(schema, "mam_prediction_fit")
+            self.assertEqual(blocks[1]["image_url"]["url"], current_image)
+            self.assertEqual(list(request["judgments"]), ["1"])
+            self.assertEqual(request["judgments"]["1"]["polarity"], "positive")
+            matches = []
+            if current_image == "B":
+                matches.append({"id": "1", "relation": "direct", "cue_id": "1",
+                                "application": "Muted colours with a clear subject."})
+            return json.dumps({"matches": matches})
+
+        api.complete.side_effect = respond
+        result = grounded_tool.contrast_preferences(api, self.history, self.target, q,
+                                                     dict.fromkeys("ABCD", {}), lambda path: path.name)
+        self.assertEqual(pictures, list("ABCD"))
+        self.assertEqual({label for label, rows in result["targets"].items() if rows}, {"B"})
+        evidence = result["targets"]["B"][0]
+        self.assertEqual((evidence["quote"], evidence["post_id"], evidence["visible_cue"]),
+                         (self.quote, self.post["id"], "Observed treatment in B"))
+
+    def test_v012_explicit_stance_requires_a_verb_governing_the_exact_feature(self):
+        from aesmme_aesthetic_memory.grounded_tool import explicit_prediction_polarity
+
+        self.assertEqual(explicit_prediction_polarity(
+            "I normally go for plain backgrounds; this one is an exception.", "plain backgrounds"), "positive")
+        self.assertEqual(explicit_prediction_polarity(
+            "I don't like hard light, although the timing works.", "hard light"), "negative")
+        self.assertEqual(explicit_prediction_polarity(
+            "I don't dislike hard light, although I would try softer light.", "hard light"), "unclear")
+        self.assertIsNone(explicit_prediction_polarity(
+            "I prefer muted colours, but the light is harsh.", "harsh"))
+
+    def test_v013_reviews_every_candidate_before_matching_and_preserves_both_polarities(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        passages = {
+            str(i): {"post_id": f"P{i}", "quote": (f"I like the soft light in image {i}." if i <= 9
+                                                  else f"I posted image {i} last week."),
+                     "before": "", "after": ""}
+            for i in range(1, 25)
+        }
+        passages["24"]["quote"] = "I dislike the hard light behind the subject."
+        question = "How would Emma react to the lighting in this photo?"
+        visual_fit = {"1": "comparable", "5": "condition_mismatch", "6": "irrelevant",
+                      "7": "uncertain", "24": "comparable"}
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,fixture"}}
+        api, audit, batches = Mock(), {}, []
+
+        def respond(messages, **settings):
+            schema = settings["response_format"]["json_schema"]
+            blocks = messages[-1]["content"]
+            data = json.loads(blocks[0]["text"])
+            self.assertNotIn("options", data)
+            if schema["name"] == "mam_batch_source":
+                self.assertEqual(set(data), {"passages"})
+                self.assertEqual(len(blocks), 1)
+                pool = data["passages"]
+                self.assertEqual(pool, {i: passages[i] for i in pool})
+                decisions = {
+                    i: {"status": "relevant" if int(i) <= 8 or i == "24" else "irrelevant",
+                        "reason": "source audit detail", "scope": "lighting", "aspect": "lighting",
+                        "polarity": {"24": "negative", "9": "unclear"}.get(i, "positive"),
+                        "condition": "", "basis": "stated_preference"}
+                    for i in pool
+                }
+            else:
+                self.assertEqual(schema["name"], "mam_batch_visual")
+                self.assertEqual(data["question"], question)
+                self.assertEqual(data["search_focus"], "lighting")
+                self.assertEqual(blocks[1:], [image])
+                pool = data["judgments"]
+                decisions = {
+                    i: {"status": visual_fit.get(i, "visible"), "reason": "visual audit detail",
+                        **{k: v for k, v in entry["claim"].items()},
+                        "visual_cue": "" if i == "8" else "a lit subject"}
+                    for i, entry in pool.items()
+                }
+                for i, entry in pool.items():
+                    self.assertEqual(entry["passage"], passages[i])
+                    self.assertNotIn("reason", entry["claim"])
+            self.assertEqual(schema["schema"]["properties"]["decisions"]["required"], list(pool))
+            batches.append((schema["name"], list(pool)))
+            return json.dumps({"decisions": decisions})
+
+        api.complete.side_effect = respond
+        result = grounded_tool.batched_source_select(api, question, "lighting", passages, [image], audit)
+        self.assertEqual([name for name, _ in batches], ["mam_batch_source"] * 4 + ["mam_batch_visual"] * 2)
+        self.assertEqual([i for _, batch in batches[:4] for i in batch], list(passages))
+        self.assertEqual([len(batch) for _, batch in batches], [6, 6, 6, 6, 6, 4])
+        self.assertEqual(set(audit["source"]), set(passages))
+        self.assertEqual(set(audit["visual"]), {str(i) for i in range(1, 10)} | {"24"})
+        self.assertEqual(audit["visual"]["5"]["status"], "condition_mismatch")
+        self.assertEqual(audit["selected_ids"], ["2", "3", "24"])
+        self.assertEqual([(match["id"], match["polarity"]) for match in result["matches"]],
+                         [("2", "positive"), ("3", "positive"), ("24", "negative")])
+        self.assertNotIn("audit detail", json.dumps(result))
+
+    def test_v013_rejects_incomplete_batch_decisions(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        api = Mock()
+        api.complete.return_value = '{"decisions":{}}'
+        passages = {"1": {"post_id": self.post["id"], "quote": self.quote, "before": "", "after": ""}}
+        with self.assertRaisesRegex(ValueError, "every passage ID"):
+            grounded_tool.batched_source_select(api, "What would Emma like?", "colour", passages, [], {})
+        api.complete.assert_called_once()
+
+    def test_v013_caches_four_image_reviews_separately_from_answer_evidence(self):
+        from forum_baselines.run import run_backend
+
+        self.public_fixture()
+        row = load_public(self.root)[0]
+        options = []
+        for label in "ABCD":
+            path = self.root / f"{label}.png"
+            path.write_bytes(label.encode())
+            options.append({"label": label, "image": {"path": str(path)}})
+        row["question"].update(prompt="Which image would Emma like?", options=options)
+        baseline, addon = Mock(), Mock()
+        baseline.retrieve.return_value = []
+        api = Mock(failed_calls=0, model="fixture", base_url="local")
+        visual = Mock(max_side=384)
+        visual.encode.side_effect = lambda path: "data:image/png;base64," + path.stem
+        model_calls, checked_images = [], []
+
+        def respond(messages, **settings):
+            name = settings["response_format"]["json_schema"]["name"]
+            model_calls.append(name)
+            if name == "answer":
+                delivered = json.dumps(messages)
+                self.assertNotIn("private audit reason", delivered)
+                return '{"prediction":"C"}' if self.quote in delivered else '{"prediction":"A"}'
+            blocks = messages[-1]["content"]
+            if name == "image_observation":
+                return json.dumps(dict.fromkeys(MODULES, "Muted colours."))
+            if name == "mam_source_query":
+                self.assertEqual(len(blocks), 1)
+                return '{"focus":"colour","terms":["muted colours"]}'
+            data = json.loads(blocks[0]["text"])
+            if name == "mam_batch_source":
+                self.assertEqual(len(blocks), 1)
+                decision = {"status": "relevant", "reason": "private audit reason", "scope": "muted colours",
+                            "aspect": "palette", "polarity": "positive", "condition": "clear subject",
+                            "basis": "stated_preference"}
+                return json.dumps({"decisions": dict.fromkeys(data["passages"], decision)})
+            self.assertEqual(name, "mam_batch_visual")
+            self.assertEqual(len(blocks), 2)
+            label = blocks[1]["image_url"]["url"][-1]
+            checked_images.append(label)
+            status = "visible" if label == "C" else "irrelevant"
+            return json.dumps({"decisions": {
+                key: {**entry["claim"], "status": status, "reason": "private audit reason",
+                      "visual_cue": "muted colours"} for key, entry in data["judgments"].items()
+            }})
+
+        api.complete.side_effect = respond
+        options = {"mam_backend": addon, "use_mam_tool": True, "tool_version": "0.13",
+                   "source_cache": self.root / "cache"}
+        first = self.root / "first"
+        records = run_backend([row], baseline, api, visual, first, self.root, **options)
+        self.assertEqual(checked_images, list("ABCD"))
+        arms = records[0]["arms"]
+        self.assertEqual((arms["baseline"]["prediction"], arms["with_mam"]["prediction"]), ("A", "C"))
+        trace = arms["with_mam"]["mam_tool"]
+        self.assertEqual(trace["answer_evidence_sha256"], digest(trace["response"]))
+        self.assertEqual(trace["response"]["targets"]["C"][0]["quote"], self.quote)
+        [audit_path] = list((first / "mam_candidate_audit").glob("*.json"))
+        audit = json.loads(audit_path.read_text())
+        self.assertEqual(trace["candidate_audit_sha256"], digest(audit))
+        self.assertEqual(audit["targets"]["C"]["source"]["1"]["reason"], "private audit reason")
+        model_calls.clear()
+        second = self.root / "second"
+        self.assertEqual(run_backend([row], baseline, api, visual, second, self.root, **options), records)
+        self.assertEqual(model_calls, ["image_observation"] * 4 + ["answer"] * 2)
+        self.assertEqual(run_backend([row], baseline, api, visual, first, self.root, **options), records)
+
+    def test_source_recall_uses_the_question_image_to_anchor_earlier_comments(self):
+        from aesmme_aesthetic_memory import grounded_tool
+
+        authored = "The colours seemed rather flat even after the rework."
+        other_author = "The treatment of the colours was perfect in this picture."
+        image = self.history["posts"][0]["content"][0]
+        history = {
+            "id": "H1",
+            "posts": [
+                {**self.history["posts"][0], "content": [
+                    {"type": "format", "content": [image]},
+                    {"type": "text", "text": other_author},
+                ]},
+                {**self.post, "content": [{"type": "text", "text": authored}]},
+                *[{**self.post, "id": f"recent-{i}", "content": [
+                    {"type": "text", "text": f"I liked the colours in a different image, version {i}."},
+                ]} for i in range(30)],
+            ],
+        }
+        question = {"prompt": "What did Emma say about the colours in this image?", "images": [image],
+                    "options": [{"label": label, "text": f"Undisclosed choice {label}"} for label in "ABCD"]}
+        api = Mock()
+        encode = Mock(return_value="data:image/png;base64,fixture")
+
+        def respond(messages, **settings):
+            schema = settings["response_format"]["json_schema"]["name"]
+            content = messages[-1]["content"]
+            self.assertEqual(content[1], {"type": "image_url", "image_url": {"url": encode.return_value}})
+            self.assertNotIn("Undisclosed choice", content[0]["text"])
+            if schema == "mam_recall_query":
+                return '{"focus":"the colours in the pictured work","terms":["colours"]}'
+            self.assertEqual(schema, "mam_recall_select")
+            pool = json.loads(content[0]["text"])["passages"]
+            self.assertNotIn(other_author, json.dumps(pool))
+            anchored = pool["1"]
+            self.assertEqual(anchored["quote"], authored)
+            self.assertEqual(anchored["posts_from_question_image"], 1)
+            return '{"matches":[{"id":"1","scope":"The colours looked flat."}]}'
+
+        api.complete.side_effect = respond
+        result = grounded_tool.source_preferences(api, history, self.target, question, None, encode, recall=True)
+        [evidence] = result["targets"]["work"]
+        self.assertEqual((evidence["post_id"], evidence["quote"]), (self.post["id"], authored))
+        encode.assert_called_once_with(Path(image["path"]))
+
+    def test_source_evidence_from_its_own_snapshot_reaches_final_answer(self):
+        from forum_baselines.run import run_backend
+
+        self.public_fixture()
+        prediction = load_public(self.root)[0]
+        prediction["question"]["prompt"] = "How would Emma react to the background of this bird photo?"
+        own = "I prefer a plain backdrop when the branches would compete with the bird."
+        prediction["history"]["posts"][1]["content"].append({"type": "text", "text": own})
+        recall = deepcopy(prediction)
+        recall["question"].update(id="F1-recall", history_id="H2", prompt="Which lens did Emma say she used?",
+                                  options=[{"label": label, "text": f"Private choice {label}"} for label in "ABCD"])
+        recall["history"]["id"] = "H2"
+        recall_quote = "I used the 50 mm lens for the photograph I shared that morning."
+        recall["history"]["posts"][1]["content"] = [{"type": "text", "text": recall_quote}]
+        no_evidence = deepcopy(recall)
+        no_evidence["question"].update(id="F1-recall-empty", prompt="Which shutter speed did Emma use?")
+        native, addon, api = Mock(), Mock(), Mock(failed_calls=0)
+        native.retrieve.return_value = []
+        answer_requests = []
+        lookup_stages = []
+
+        def respond(messages, **settings):
+            schema = settings["response_format"]["json_schema"]["name"]
+            if schema != "answer":
+                lookup_stages.append(schema)
+            if schema == "mam_source_query":
+                return json.dumps({"terms": ["background", "backdrop", "branches"], "focus": "background"})
+            if schema == "mam_source_select":
+                content = messages[-1]["content"]
+                request = json.loads(content if isinstance(content, str) else content[0]["text"])
+                evidence_id = next(key for key, item in request["passages"].items() if item["quote"] == own)
+                self.assertNotIn(recall_quote, json.dumps(request))
+                return json.dumps({"matches": [{
+                    "id": evidence_id, "aspect": "background", "polarity": "negative",
+                    "scope": "branches competing with the bird", "condition": "if branches compete with the bird",
+                    "match": "visible", "basis": "stated_preference",
+                }]})
+            if schema in {"mam_recall_query", "mam_recall_select"}:
+                request = json.loads(messages[-1]["content"][0]["text"])
+                self.assertNotIn("Private choice", json.dumps(request))
+                self.assertNotIn(own, json.dumps(request))
+                if schema == "mam_recall_query":
+                    return json.dumps({"terms": ["50 mm", "camera lens"], "focus": "lens"})
+                evidence_id = next(key for key, item in request["passages"].items()
+                                   if item["quote"] == recall_quote)
+                if "shutter speed" in request["question"]:
+                    return json.dumps({"matches": []})
+                return json.dumps({"matches": [{"id": evidence_id, "scope": "The lens was 50 mm."}]})
+            self.assertEqual(schema, "answer")
+            answer_requests.append(messages)
+            serialized = json.dumps(messages)
+            return json.dumps({"prediction": "B" if any(quote in serialized for quote in (own, recall_quote)) else "A"})
+
+        api.complete.side_effect = respond
+        output = self.root / "source_pair"
+        rows = [prediction, recall, no_evidence]
+        with patch("forum_baselines.run.wants_preferences", side_effect=AssertionError("uses old router")):
+            records = run_backend(rows, native, api, Mock(), output, self.root,
+                                  mam_backend=addon, use_mam_tool=True, tool_version="0.11")
+        addon.build.assert_not_called()
+        self.assertEqual(lookup_stages, ["mam_source_query", "mam_source_select", "mam_recall_query",
+                                         "mam_recall_select", "mam_recall_query", "mam_recall_select"])
+        self.assertEqual(len(answer_requests), 5)
+        self.assertNotIn(own, json.dumps(answer_requests[0]))
+        self.assertIn(own, json.dumps(answer_requests[1]))
+        self.assertNotIn(own, json.dumps(answer_requests[2]))
+        self.assertNotIn(own, json.dumps(answer_requests[3]))
+        self.assertNotIn(recall_quote, json.dumps(answer_requests[2]))
+        self.assertIn(recall_quote, json.dumps(answer_requests[3]))
+        self.assertEqual(answer_requests[1][:3], answer_requests[0])
+        self.assertEqual(answer_requests[3][:3], answer_requests[2])
+        base, augmented = (records[0]["arms"][arm] for arm in ("baseline", "with_mam"))
+        self.assertEqual(base["retrieval_sha256"], augmented["retrieval_sha256"])
+        self.assertEqual((base["prediction"], augmented["prediction"]), ("A", "B"))
+        tool = augmented["mam_tool"]
+        self.assertEqual(tool["answer_evidence_sha256"], digest(tool["response"]))
+        evidence = tool["response"]["targets"]["work"][0]
+        self.assertEqual((evidence["quote"], evidence["post_id"]), (own, self.post["id"]))
+        base_recall, aug_recall = (records[1]["arms"][arm] for arm in ("baseline", "with_mam"))
+        self.assertEqual(base_recall["retrieval_sha256"], aug_recall["retrieval_sha256"])
+        self.assertEqual((base_recall["prediction"], aug_recall["prediction"]), ("A", "B"))
+        recall_trace = aug_recall["mam_tool"]
+        self.assertEqual(recall_trace["answer_evidence_sha256"], digest(recall_trace["response"]))
+        recall_source = recall_trace["response"]["targets"]["work"][0]
+        self.assertEqual((recall_source["quote"], recall_source["post_id"]), (recall_quote, self.post["id"]))
+        self.assertNotIn("polarity", recall_source)
+        empty_arms = records[2]["arms"]
+        self.assertEqual(empty_arms["baseline"]["raw"], empty_arms["with_mam"]["raw"])
+        self.assertTrue(empty_arms["with_mam"]["mam_tool"]["called"])
+        self.assertEqual(empty_arms["with_mam"]["mam_tool"]["response"]["targets"], {"work": []})
+        self.assertEqual(run_backend(rows, native, api, Mock(), output, self.root,
+                                     mam_backend=addon, use_mam_tool=True, tool_version="0.11"), records)
+        self.assertEqual(len(answer_requests), 5)
+        checkpoint = output / "answers" / (digest(prediction["question"]["id"]) + ".json")
+        saved = json.loads(checkpoint.read_text())
+        del saved["arms"]["with_mam"]["mam_tool"]["answer_evidence_sha256"]
+        checkpoint.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "Invalid checkpoint"):
+            run_backend(rows, native, api, Mock(), output, self.root, mam_backend=addon,
+                        use_mam_tool=True, tool_version="0.11")
+
+    def test_v010_keeps_original_recall_routing(self):
+        from forum_baselines.run import run_backend
+
+        self.public_fixture()
+        recall = load_public(self.root)[0]
+        recall["question"].update(prompt="Which lens did Emma say she used?",
+                                  options=[{"label": label, "text": label} for label in "ABCD"])
+        native, addon, api = Mock(), Mock(), Mock(failed_calls=0)
+        native.retrieve.return_value = []
+        api.complete.return_value = '{"prediction":"C"}'
+        [result] = run_backend([recall], native, api, Mock(), self.root / "v010_recall", self.root,
+                               mam_backend=addon, use_mam_tool=True, tool_version="0.10")
+        original, paired = (result["arms"][arm] for arm in ("baseline", "with_mam"))
+        self.assertEqual(paired["prediction"], original["prediction"])
+        self.assertEqual(paired["mam_tool"]["route"], "event_recall")
+        self.assertFalse(paired["mam_tool"]["called"])
+        api.complete.assert_called_once()
+        addon.build.assert_not_called()
+
     def test_existing_memory3_runner_uses_addon_and_baseline_stays_native(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aesmme_memory3"))
         from aesmme_memory import runner

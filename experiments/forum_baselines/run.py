@@ -34,6 +34,7 @@ NATIVE_BACKENDS = {
     'mem0': 'storage',
 }
 BACKENDS = {'model_only': None, 'mam': 'aesmme_aesthetic_memory.mam', **NATIVE_BACKENDS}
+SOURCE_TOOL_VERSIONS = {grounded_tool.SOURCE_VERSION, grounded_tool.CONTRAST_VERSION, grounded_tool.BATCHED_VERSION}
 
 
 class ModelOnly:
@@ -223,9 +224,12 @@ def answer(api, visual, row, retrieved, *, mam_evidence=None, observations=None,
 
 
 def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=None, inspect_four_images=False,
-                use_mam_tool=False, tool_version="0.9"):
+                use_mam_tool=False, tool_version="0.9", source_cache=None):
     revised = use_mam_tool and tool_version != "0.8"
     scoped = revised and tool_version == grounded_tool.SCOPED_VERSION
+    source_first = revised and tool_version in SOURCE_TOOL_VERSIONS
+    contrast = tool_version == grounded_tool.CONTRAST_VERSION
+    batched = tool_version == grounded_tool.BATCHED_VERSION
     if use_mam_tool and mam_backend is None:
         raise ValueError('MAM tool mode requires a memory backend')
     groups = {}
@@ -263,6 +267,17 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                         valid_mam = (valid_mam and isinstance(payload, dict) and
                                      set(payload.get('targets', {})) == targets and
                                      digest(payload) == tool_trace.get('response_sha256'))
+                    if source_first:
+                        valid_mam = valid_mam and called
+                        if valid_mam and called and any(payload['targets'].values()):
+                            valid_mam = tool_trace.get('answer_evidence_sha256') == digest(payload)
+                    if batched and grounded_tool.is_prediction(q):
+                        audit_path = output / 'mam_candidate_audit' / path.name
+                        audit = json.loads(audit_path.read_text()) if audit_path.is_file() else None
+                        valid_mam = (valid_mam and isinstance(audit, dict)
+                                     and audit.get('question_id') == q['id']
+                                     and audit.get('user_id') == uid and audit.get('history_id') == hid
+                                     and tool_trace.get('candidate_audit_sha256') == digest(audit))
                     if not called or (valid_mam and not any(payload['targets'].values())):
                         valid_mam = valid_mam and augmented.get('raw') == result['arms']['baseline']['raw'] and (
                             augmented.get('prediction') == result['arms']['baseline']['prediction'])
@@ -291,10 +306,53 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                 api.stage = f'{uid}:{hid}:mam_ingestion'
                 mam_state = mam_backend.build(deepcopy(history), user)
 
-            def get_preferences(question, observations):
+            def get_preferences(question, observations, audit=None):
                 nonlocal mam_state
                 stage = api.stage
                 try:
+                    if source_first:
+                        api.stage = question['id'] + ':mam_source_lookup'
+                        retrieval = (api, first['history'], first['target_name'], question, observations, visual.encode)
+                        recall = not grounded_tool.is_prediction(question)
+
+                        def fetch():
+                            if contrast and not recall:
+                                return grounded_tool.contrast_preferences(*retrieval)
+                            if batched and not recall:
+                                return grounded_tool.source_preferences(*retrieval, batched=True, audit=audit)
+                            return grounded_tool.source_preferences(*retrieval, recall=recall)
+
+                        if source_cache is None:
+                            return fetch()
+                        images = question['images']
+                        if contrast or batched:
+                            images = images + [option['image'] for option in question['options'] if 'image' in option]
+                        cache_key = [grounded_tool.CODE_HASH, api.model, api.base_url, visual.max_side,
+                                     uid, first['target_name'], first['history'], question, observations, recall,
+                                     [hashlib.sha256(Path(im['path']).read_bytes()).hexdigest() for im in images]]
+                        if contrast or batched:
+                            cache_key.append(tool_version)
+                        identity = digest(cache_key)
+                        source_cache.mkdir(parents=True, exist_ok=True)
+                        cached = source_cache / (identity + '.json')
+                        with cached.with_suffix('.lock').open('a') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX)
+                            if cached.is_file():
+                                value = json.loads(cached.read_text())
+                                if value['identity'] != identity or digest(value['result']) != value['sha256']:
+                                    raise ValueError('Invalid cached MAM source evidence')
+                                if audit is not None:
+                                    cached_audit = value.get('audit')
+                                    if not isinstance(cached_audit, dict) or digest(cached_audit) != value.get('audit_sha256'):
+                                        raise ValueError('Invalid cached MAM candidate audit')
+                                    audit.update(cached_audit)
+                                return value['result']
+                            result = fetch()
+                            value = {'identity': identity, 'sha256': digest(result), 'result': result}
+                            if audit is not None:
+                                value.update(audit=audit, audit_sha256=digest(audit))
+                            write_json(cached, value)
+                            return result
                     if mam_state is None:
                         api.stage = f'{uid}:{hid}:mam_ingestion'
                         mam_state = mam_backend.build(deepcopy(history), user)
@@ -323,17 +381,26 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                     trace = {'name': MAM_TOOL['name'], 'version': tool_version, 'called': False,
                              'route': 'event_recall'}
                     augmented = dict(record['arms']['baseline'])
-                    if grounded_tool.is_prediction(q):
+                    if source_first or grounded_tool.is_prediction(q):
                         api.stage = q['id'] + ':mam_route'
-                        call = wants_preferences(api, "Predict this user's response to unseen work. " + q['prompt'])
+                        call = source_first or wants_preferences(
+                            api, "Predict this user's response to unseen work. " + q['prompt'])
                         trace.update(called=call, route='call' if call else 'agent_skip')
                         if call:
-                            response = get_preferences(q, observations)
+                            audit = {} if batched and grounded_tool.is_prediction(q) else None
+                            response = get_preferences(q, observations, audit)
                             trace.update(response=response, response_sha256=digest(response))
                             if any(response['targets'].values()):
                                 api.stage = q['id'] + ':with_mam:answer'
                                 augmented = answer(api, visual, row, retrieved, observations=observations,
                                                    preference_tool=lambda: response, tool_decided=True)
+                                if source_first:
+                                    trace['answer_evidence_sha256'] = augmented['mam_tool']['response_sha256']
+                            if audit is not None:
+                                audit_record = {'question_id': q['id'], 'user_id': uid, 'history_id': hid,
+                                                'targets': audit}
+                                trace['candidate_audit_sha256'] = digest(audit_record)
+                                write_json(output / 'mam_candidate_audit' / (digest(q['id']) + '.json'), audit_record)
                     augmented['mam_tool'] = trace
                     record['arms']['with_mam'] = augmented
                 elif mam_backend is not None:
@@ -368,21 +435,34 @@ def execute(args, rows, report):
 
     grounded = args.with_mam_tool and args.mam_tool_version != '0.8'
     scoped = grounded and args.mam_tool_version == grounded_tool.SCOPED_VERSION
+    source_first = grounded and args.mam_tool_version in SOURCE_TOOL_VERSIONS
 
     class CompleteAPI(AuditedAPI):
         def chat_create(self, **payload):
             result = super().chat_create(**payload)
             schema_name = (payload.get('response_format') or {}).get('json_schema', {}).get('name')
-            scoped_retry = scoped and schema_name in {'mam_evidence', 'mam_scoped_check', 'mam_match'}
+            contrast_retry = args.mam_tool_version == grounded_tool.CONTRAST_VERSION and schema_name in {
+                'mam_prediction_query', 'mam_prediction_source', 'mam_prediction_verify', 'mam_prediction_fit',
+            }
+            batched_retry = args.mam_tool_version == grounded_tool.BATCHED_VERSION and schema_name in {
+                'mam_batch_source', 'mam_batch_visual',
+            }
+            scoped_retry = (
+                scoped and schema_name in {'mam_evidence', 'mam_scoped_check', 'mam_match'}
+                or source_first and schema_name in {'mam_source_query', 'mam_source_select',
+                                                     'mam_recall_query', 'mam_recall_select'}
+                or contrast_retry or batched_retry
+            )
             if ((schema_name == 'mam_preferences' or scoped_retry) and len(result.choices) == 1
                     and getattr(result.choices[0], 'finish_reason', None) == 'length'):
                 self.record({'stage': self.stage, 'status': 'mam_structured_length_retry' if scoped_retry
                              else 'mam_summary_length_retry',
                              'finish_reason': 'length', 'repetition_penalty': 1.12})
                 messages = deepcopy(payload['messages'])
-                messages[0]['content'] += (
-                    '\nOutput compact JSON on one line. Avoid quoting titles or text inside the paragraph. '
-                    'Close all fields and the outer object promptly.')
+                messages[0]['content'] += '\nOutput compact JSON on one line.'
+                if not (contrast_retry or batched_retry):
+                    messages[0]['content'] += ' Avoid quoting titles or text inside the paragraph.'
+                messages[0]['content'] += ' Close all fields and the outer object promptly.'
                 retry = {**payload, 'messages': messages, 'repetition_penalty': 1.12}
                 if scoped_retry:
                     retry['max_tokens'] = payload['max_tokens'] + 1500
@@ -440,7 +520,8 @@ def execute(args, rows, report):
                            if args.with_mam or args.with_mam_tool else None)
             records = run_backend(rows, backend, args.api, visual, args.output, args.dataset / 'model_inputs_en',
                                   mam_backend=mam_backend, inspect_four_images=args.architecture == 'mam',
-                                  use_mam_tool=args.with_mam_tool, tool_version=args.mam_tool_version)
+                                  use_mam_tool=args.with_mam_tool, tool_version=args.mam_tool_version,
+                                  source_cache=(args.mam_cache / 'source' if source_first and args.mam_cache else None))
         finally:
             if hasattr(backend, 'close'):
                 backend.close()
@@ -470,8 +551,10 @@ def main():
     parser.add_argument('--resume', action='store_true')
     mam_options = parser.add_mutually_exclusive_group()
     mam_options.add_argument('--with-mam', action='store_true', help='Pair native answers with an injected MAM summary')
-    mam_options.add_argument('--with-mam-tool', action='store_true', help='Pair native answers with optional MAM tool calls')
-    parser.add_argument('--mam-tool-version', choices=['0.8', '0.9', grounded_tool.SCOPED_VERSION],
+    mam_options.add_argument('--with-mam-tool', action='store_true', help='Pair native answers with a versioned MAM tool')
+    parser.add_argument('--mam-tool-version',
+                        choices=['0.8', '0.9', grounded_tool.SCOPED_VERSION, grounded_tool.SOURCE_VERSION,
+                                 grounded_tool.CONTRAST_VERSION, grounded_tool.BATCHED_VERSION],
                         help='Optional tool protocol, default 0.9')
     parser.add_argument('--mam-cache', type=Path, help='Reuse the same MAM snapshot and classification cache across paired runs')
     parser.add_argument('--mam-extraction-archive', type=Path, help='Read matching v0.9 extraction checkpoints for v0.10')
@@ -509,7 +592,10 @@ def main():
         report['arms'] = ['baseline', 'with_mam']
     if args.with_mam_tool:
         tool_protocol = {'0.8': 'optional-json-call-v1', '0.9': 'source-scoped-v2',
-                         grounded_tool.SCOPED_VERSION: 'source-scoped-v3'}
+                         grounded_tool.SCOPED_VERSION: 'source-scoped-v3',
+                         grounded_tool.SOURCE_VERSION: 'source-passage-retrieval-v2',
+                         grounded_tool.CONTRAST_VERSION: 'source-polarity-visual-fit-v1',
+                         grounded_tool.BATCHED_VERSION: 'batched-candidate-selection-v1'}
         report['mam_tool'] = {'name': MAM_TOOL['name'], 'protocol': tool_protocol[args.mam_tool_version],
                              'version': args.mam_tool_version}
     if paired or args.architecture == 'mam':
@@ -523,7 +609,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as locks:
         paths = [args.output / '.lock']
-        if args.mam_cache:
+        if args.mam_cache and args.mam_tool_version not in SOURCE_TOOL_VERSIONS:
             args.mam_cache.mkdir(parents=True, exist_ok=True)
             paths.append(args.mam_cache / '.paired_mam.lock')
         for path in paths:

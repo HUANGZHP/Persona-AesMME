@@ -982,6 +982,34 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(explicit_prediction_polarity(
             "I prefer muted colours, but the light is harsh.", "harsh"))
 
+    def test_v014_merges_candidates_and_preserves_a_low_ranked_exact_quote(self):
+        from aesmme_aesthetic_memory import grounded_tool
+        from forum_baselines.run import ranked_quote_evidence
+
+        first = {"post_id": "P1", "quote": "I prefer clean shapes.", "before": "", "after": ""}
+        second = {"post_id": "P2", "quote": "Soft light brings out the detail.", "before": "", "after": ""}
+        target = {"post_id": "P3", "quote": "I like dark colours when they frame the subject.",
+                  "before": "", "after": ""}
+        queries = {
+            "A": {"query": {"focus": "color"}, "passages": {"1": first, "2": target}},
+            "B": {"query": {"focus": "light"}, "passages": {"1": second, "2": first}},
+        }
+        api, audit = Mock(), {}
+
+        def rank(messages, **settings):
+            data = json.loads(messages[-1]["content"])
+            self.assertEqual(data["passages"], {"1": first, "2": second, "3": target})
+            self.assertEqual(data["search_focus"], ["color", "light"])
+            self.assertNotIn("options", data)
+            return '{"1": 2, "2": 3, "3": 0}'
+
+        api.complete.side_effect = rank
+        response = grounded_tool.rank_prediction_quotes(api, "Which image would Emma like?", queries, audit=audit)
+        self.assertEqual(list(response["targets"]), ["work"])
+        self.assertEqual(audit["backup_ids"], ["3"])
+        self.assertEqual(ranked_quote_evidence(response)[1:],
+                         [{"text": passage["quote"]} for passage in (second, first, target)])
+
     def test_v013_reviews_every_candidate_before_matching_and_preserves_both_polarities(self):
         from aesmme_aesthetic_memory import grounded_tool
 
@@ -1163,12 +1191,13 @@ class RunnerTests(unittest.TestCase):
             anchored = pool["1"]
             self.assertEqual(anchored["quote"], authored)
             self.assertEqual(anchored["posts_from_question_image"], 1)
-            return '{"matches":[{"id":"1","scope":"The colours looked flat."}]}'
+            return '{"matches":[{"id":"1","scope":"The colours\nlooked flat."}]}'
 
         api.complete.side_effect = respond
         result = grounded_tool.source_preferences(api, history, self.target, question, None, encode, recall=True)
         [evidence] = result["targets"]["work"]
         self.assertEqual((evidence["post_id"], evidence["quote"]), (self.post["id"], authored))
+        self.assertEqual(evidence["scope"], "The colours\nlooked flat.")
         encode.assert_called_once_with(Path(image["path"]))
 
     def test_source_evidence_from_its_own_snapshot_reaches_final_answer(self):

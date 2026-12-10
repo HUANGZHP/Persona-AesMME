@@ -34,7 +34,8 @@ NATIVE_BACKENDS = {
     'mem0': 'storage',
 }
 BACKENDS = {'model_only': None, 'mam': 'aesmme_aesthetic_memory.mam', **NATIVE_BACKENDS}
-SOURCE_TOOL_VERSIONS = {grounded_tool.SOURCE_VERSION, grounded_tool.CONTRAST_VERSION, grounded_tool.BATCHED_VERSION}
+SOURCE_TOOL_VERSIONS = {grounded_tool.SOURCE_VERSION, grounded_tool.CONTRAST_VERSION,
+                        grounded_tool.BATCHED_VERSION, grounded_tool.QUOTE_RANK_VERSION}
 
 
 class ModelOnly:
@@ -223,6 +224,10 @@ def answer(api, visual, row, retrieved, *, mam_evidence=None, observations=None,
     return result
 
 
+def ranked_quote_evidence(response):
+    return [{'text': response['interpretation']}] + [{'text': row['quote']} for row in response['targets']['work']]
+
+
 def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=None, inspect_four_images=False,
                 use_mam_tool=False, tool_version="0.9", source_cache=None):
     revised = use_mam_tool and tool_version != "0.8"
@@ -230,6 +235,8 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
     source_first = revised and tool_version in SOURCE_TOOL_VERSIONS
     contrast = tool_version == grounded_tool.CONTRAST_VERSION
     batched = tool_version == grounded_tool.BATCHED_VERSION
+    quote_rank = tool_version == grounded_tool.QUOTE_RANK_VERSION
+    audit_candidates = batched or quote_rank
     if use_mam_tool and mam_backend is None:
         raise ValueError('MAM tool mode requires a memory backend')
     groups = {}
@@ -263,15 +270,17 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                     called = tool_trace.get('called')
                     payload = tool_trace.get('response')
                     if called:
-                        targets = {o['label'] for o in q['options']} if is_four_image(q) else {'work'}
+                        targets = {o['label'] for o in q['options']} if is_four_image(q) and not quote_rank else {'work'}
                         valid_mam = (valid_mam and isinstance(payload, dict) and
                                      set(payload.get('targets', {})) == targets and
                                      digest(payload) == tool_trace.get('response_sha256'))
                     if source_first:
                         valid_mam = valid_mam and called
                         if valid_mam and called and any(payload['targets'].values()):
-                            valid_mam = tool_trace.get('answer_evidence_sha256') == digest(payload)
-                    if batched and grounded_tool.is_prediction(q):
+                            evidence = (ranked_quote_evidence(payload) if quote_rank and grounded_tool.is_prediction(q)
+                                        else payload)
+                            valid_mam = tool_trace.get('answer_evidence_sha256') == digest(evidence)
+                    if audit_candidates and grounded_tool.is_prediction(q):
                         audit_path = output / 'mam_candidate_audit' / path.name
                         audit = json.loads(audit_path.read_text()) if audit_path.is_file() else None
                         valid_mam = (valid_mam and isinstance(audit, dict)
@@ -318,6 +327,8 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                         def fetch():
                             if contrast and not recall:
                                 return grounded_tool.contrast_preferences(*retrieval)
+                            if quote_rank and not recall:
+                                return grounded_tool.source_preferences(*retrieval, quote_rank=True, audit=audit)
                             if batched and not recall:
                                 return grounded_tool.source_preferences(*retrieval, batched=True, audit=audit)
                             return grounded_tool.source_preferences(*retrieval, recall=recall)
@@ -325,12 +336,12 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                         if source_cache is None:
                             return fetch()
                         images = question['images']
-                        if contrast or batched:
+                        if contrast or audit_candidates:
                             images = images + [option['image'] for option in question['options'] if 'image' in option]
                         cache_key = [grounded_tool.CODE_HASH, api.model, api.base_url, visual.max_side,
                                      uid, first['target_name'], first['history'], question, observations, recall,
                                      [hashlib.sha256(Path(im['path']).read_bytes()).hexdigest() for im in images]]
-                        if contrast or batched:
+                        if contrast or audit_candidates:
                             cache_key.append(tool_version)
                         identity = digest(cache_key)
                         source_cache.mkdir(parents=True, exist_ok=True)
@@ -387,15 +398,20 @@ def run_backend(rows, backend, api, visual, output, media_root, *, mam_backend=N
                             api, "Predict this user's response to unseen work. " + q['prompt'])
                         trace.update(called=call, route='call' if call else 'agent_skip')
                         if call:
-                            audit = {} if batched and grounded_tool.is_prediction(q) else None
+                            audit = {} if audit_candidates and grounded_tool.is_prediction(q) else None
                             response = get_preferences(q, observations, audit)
                             trace.update(response=response, response_sha256=digest(response))
                             if any(response['targets'].values()):
                                 api.stage = q['id'] + ':with_mam:answer'
-                                augmented = answer(api, visual, row, retrieved, observations=observations,
-                                                   preference_tool=lambda: response, tool_decided=True)
-                                if source_first:
-                                    trace['answer_evidence_sha256'] = augmented['mam_tool']['response_sha256']
+                                if quote_rank and grounded_tool.is_prediction(q):
+                                    augmented = answer(api, visual, row, retrieved, observations=observations,
+                                                       mam_evidence=ranked_quote_evidence(response))
+                                    trace['answer_evidence_sha256'] = augmented['mam_evidence_sha256']
+                                else:
+                                    augmented = answer(api, visual, row, retrieved, observations=observations,
+                                                       preference_tool=lambda: response, tool_decided=True)
+                                    if source_first:
+                                        trace['answer_evidence_sha256'] = augmented['mam_tool']['response_sha256']
                             if audit is not None:
                                 audit_record = {'question_id': q['id'], 'user_id': uid, 'history_id': hid,
                                                 'targets': audit}
@@ -447,11 +463,12 @@ def execute(args, rows, report):
             batched_retry = args.mam_tool_version == grounded_tool.BATCHED_VERSION and schema_name in {
                 'mam_batch_source', 'mam_batch_visual',
             }
+            quote_retry = args.mam_tool_version == grounded_tool.QUOTE_RANK_VERSION and schema_name == 'mam_quote_rank'
             scoped_retry = (
                 scoped and schema_name in {'mam_evidence', 'mam_scoped_check', 'mam_match'}
                 or source_first and schema_name in {'mam_source_query', 'mam_source_select',
                                                      'mam_recall_query', 'mam_recall_select'}
-                or contrast_retry or batched_retry
+                or contrast_retry or batched_retry or quote_retry
             )
             if ((schema_name == 'mam_preferences' or scoped_retry) and len(result.choices) == 1
                     and getattr(result.choices[0], 'finish_reason', None) == 'length'):
@@ -460,7 +477,7 @@ def execute(args, rows, report):
                              'finish_reason': 'length', 'repetition_penalty': 1.12})
                 messages = deepcopy(payload['messages'])
                 messages[0]['content'] += '\nOutput compact JSON on one line.'
-                if not (contrast_retry or batched_retry):
+                if not (contrast_retry or batched_retry or quote_retry):
                     messages[0]['content'] += ' Avoid quoting titles or text inside the paragraph.'
                 messages[0]['content'] += ' Close all fields and the outer object promptly.'
                 retry = {**payload, 'messages': messages, 'repetition_penalty': 1.12}
@@ -554,7 +571,8 @@ def main():
     mam_options.add_argument('--with-mam-tool', action='store_true', help='Pair native answers with a versioned MAM tool')
     parser.add_argument('--mam-tool-version',
                         choices=['0.8', '0.9', grounded_tool.SCOPED_VERSION, grounded_tool.SOURCE_VERSION,
-                                 grounded_tool.CONTRAST_VERSION, grounded_tool.BATCHED_VERSION],
+                                 grounded_tool.CONTRAST_VERSION, grounded_tool.BATCHED_VERSION,
+                                 grounded_tool.QUOTE_RANK_VERSION],
                         help='Optional tool protocol, default 0.9')
     parser.add_argument('--mam-cache', type=Path, help='Reuse the same MAM snapshot and classification cache across paired runs')
     parser.add_argument('--mam-extraction-archive', type=Path, help='Read matching v0.9 extraction checkpoints for v0.10')
@@ -595,7 +613,8 @@ def main():
                          grounded_tool.SCOPED_VERSION: 'source-scoped-v3',
                          grounded_tool.SOURCE_VERSION: 'source-passage-retrieval-v2',
                          grounded_tool.CONTRAST_VERSION: 'source-polarity-visual-fit-v1',
-                         grounded_tool.BATCHED_VERSION: 'batched-candidate-selection-v1'}
+                         grounded_tool.BATCHED_VERSION: 'batched-candidate-selection-v1',
+                         grounded_tool.QUOTE_RANK_VERSION: 'shared-ranked-quotes-v1'}
         report['mam_tool'] = {'name': MAM_TOOL['name'], 'protocol': tool_protocol[args.mam_tool_version],
                              'version': args.mam_tool_version}
     if paired or args.architecture == 'mam':

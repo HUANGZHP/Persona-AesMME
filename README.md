@@ -7,7 +7,7 @@ Persona-AesMME evaluates whether a multimodal agent can remember a person's aest
 | Component | Source |
 | --- | --- |
 | Native memory baselines and model-only runner | [experiments/forum_baselines/run.py](experiments/forum_baselines/run.py) |
-| MAM v0.13 evidence retrieval and visual matching | [experiments/aesmme_aesthetic_memory/grounded_tool.py](experiments/aesmme_aesthetic_memory/grounded_tool.py) |
+| MAM v0.14 evidence retrieval and quote ranking | [experiments/aesmme_aesthetic_memory/grounded_tool.py](experiments/aesmme_aesthetic_memory/grounded_tool.py) |
 | MAM state and scoring | [mam.py](experiments/aesmme_aesthetic_memory/mam.py) · [score.py](experiments/aesmme_aesthetic_memory/score.py) |
 | Classical computer vision baseline | [experiments/forum_baselines/classic_cv.py](experiments/forum_baselines/classic_cv.py) |
 
@@ -63,9 +63,9 @@ The model runner reads only `dataset/`. Scoring joins predictions to `evaluation
 
 ## MAM and memory baselines
 
-Modular Aesthetic Memory (MAM) organizes a user's own opinions into colour and light, composition, subject and expression, and style and technique. For prediction, MAM v0.13 retrieves candidate passages, checks their judgments in small batches, and compares the judged visual treatments with each candidate work. A judgment from an earlier work can inform a new work when its visual treatment and conditions apply. The tool forwards selected quotations and visual cues, and the runner writes the candidate audit separately. For recall, v0.13 uses the evidence retrieval protocol introduced in v0.11. Both arms share the native retrieval result, and the tool arm reuses the baseline answer when it receives no evidence.
+Modular Aesthetic Memory (MAM) retrieves the user's earlier comments for aesthetic recall and prediction. For prediction, v0.14 ranks verbatim passages by how directly they address the question or a visual treatment in the new work. It forwards up to four primary passages and two backups. For four-image questions, it merges the per-image retrieval results into one pool and gives the answer model the same pool for comparing all four images. For recall, it retrieves passages about the specific remembered event or judgment. Both arms share the native retrieval result. The tool arm reuses the baseline answer when the tool returns no evidence.
 
-For paired evaluations, use `--architecture personavlm` or `--architecture m3agent` with `--with-mam-tool --mam-tool-version 0.13`. Score both arms with the same scoring command and omit `--baseline-only`. The runner also includes adapters for `amem`, `memos`, `memoryos`, and `mem0`. The [baseline setup notes](experiments/forum_baselines/README.md) describe the required upstream installations. An offline regression suite checks the data and tool boundaries.
+For paired evaluations, use `--with-mam-tool --mam-tool-version 0.14` with `personavlm`, `m3agent`, `amem`, `memos`, `memoryos`, or `mem0`. Run the recall and prediction splits separately. Score both arms with the same scoring command and omit `--baseline-only`. The [baseline setup notes](experiments/forum_baselines/README.md) describe the required upstream installations. An offline regression suite checks the data and tool boundaries.
 
 ```bash
 python -m unittest discover -s experiments/aesmme_aesthetic_memory -p test_mam.py

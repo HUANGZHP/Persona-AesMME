@@ -50,6 +50,27 @@ _MEM0_RESPONSE = {
         },
     },
 }
+_MEMORYOS_SUMMARY_RESPONSE = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "memoryos_topic_summaries",
+        "strict": True,
+        "schema": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["theme", "keywords", "content"],
+                "properties": {
+                    "theme": {"type": "string"},
+                    "keywords": {"type": "array", "items": {"type": "string"}},
+                    "content": {"type": "string"},
+                },
+            },
+        },
+    },
+}
 
 
 @dataclass
@@ -225,7 +246,32 @@ class StorageBackend:
                         raise ValueError("Invalid native Mem0 extraction response") from exc
                 return result
 
-        api_type = NativeAPI if self.method == "mem0" else native.AuditedAPI
+        class MemoryOSAPI(native.AuditedAPI):
+            def chat_create(self, **payload):
+                messages = payload["messages"]
+                if not (messages and messages[0]["role"] == "system"
+                        and messages[0]["content"].startswith("You are an expert in analyzing dialogue topics.")):
+                    return super().chat_create(**payload)
+                payload["response_format"] = _MEMORYOS_SUMMARY_RESPONSE
+                result = super().chat_create(**payload)
+                try:
+                    if len(result.choices) != 1 or result.choices[0].finish_reason != "stop":
+                        raise ValueError("Truncated multi-topic summary")
+                    summaries = json.loads(result.choices[0].message.content)
+                    if not isinstance(summaries, list) or len(summaries) > 2 or any(
+                        not isinstance(item, dict) or item.keys() != {"theme", "keywords", "content"}
+                        or not isinstance(item["theme"], str) or not isinstance(item["content"], str)
+                        or not isinstance(item["keywords"], list)
+                        or any(not isinstance(keyword, str) for keyword in item["keywords"])
+                        for item in summaries
+                    ):
+                        raise ValueError("Invalid multi-topic summary records")
+                except (ValueError, TypeError) as exc:
+                    self.failed_calls += 1
+                    raise ValueError("Invalid native MemoryOS summary response") from exc
+                return result
+
+        api_type = {"mem0": NativeAPI, "memoryos": MemoryOSAPI}.get(self.method, native.AuditedAPI)
         self.api = api_type(self.output, self.model, base_url=endpoint,
                             key=os.environ.get("AESMME_API_KEY") or "local")
         self.config, self.make_adapter = config, native.make_adapter
